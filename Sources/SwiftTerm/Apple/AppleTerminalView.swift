@@ -102,6 +102,7 @@ extension TerminalView {
         #endif
         self.attributes = [:]
         self.urlAttributes = [:]
+        rowRenderCache.removeAll()
         self.colors = Array(repeating: nil, count: 256)
         self.trueColors = [:]
     }
@@ -323,7 +324,8 @@ extension TerminalView {
         #endif
         urlAttributes = [:]
         attributes = [:]
-        
+        rowRenderCache.removeAll()
+
         terminal.updateFullScreen ()
         queuePendingDisplay()
     }
@@ -632,6 +634,36 @@ extension TerminalView {
                 return PreparedRun(run: run, glyphCount: glyphCount, attributes: CTRunGetAttributes(run))
             }
             return (segment, ctLine, prepared)
+        }
+    }
+
+    var rowCacheLinkMode: UInt8 {
+        switch linkHighlightMode {
+        case .hover: return 0
+        case .hoverWithModifier: return 1
+        case .always: return 2
+        case .alwaysWithModifier: return 3
+        }
+    }
+
+    /// A row's segments, CTLines and runs: from `rowRenderCache` when the row
+    /// is one it has built, else built now. Rows whose look depends on more
+    /// than their cells — a selection, a hovered link, images — are always
+    /// built.
+    func builtRow (row: Int, line: BufferLine, cols: Int, state: RowRenderCache.State)
+        -> (ViewLineInfo, [(segment: ViewLineSegment, ctLine: CTLine, runs: [PreparedRun])])
+    {
+        let build = { () -> (ViewLineInfo, [(segment: ViewLineSegment, ctLine: CTLine, runs: [PreparedRun])]) in
+            let info = self.buildAttributedString(row: row, line: line, cols: cols)
+            return (info, self.prepareSegments(info))
+        }
+        if line.images != nil
+            || selectedColumnsRange(row: row, cols: cols) != nil
+            || linkHighlightRange?.contains(where: { $0.row == row }) == true {
+            return build()
+        }
+        return line.withCellBytes(count: cols) { bytes in
+            rowRenderCache.lookup(cells: bytes, state: state, build: build)
         }
     }
 
@@ -1291,6 +1323,13 @@ extension TerminalView {
         }
         var placeholderImageCache: [UInt32: TTImage] = [:]
 
+        rowRenderCache.beginDraw()
+        defer { rowRenderCache.endDraw(rows: displayBuffer.rows) }
+        let cacheState = RowRenderCache.State(cols: displayBuffer.cols,
+                                              customBlockGlyphs: customBlockGlyphs,
+                                              linkMode: rowCacheLinkMode,
+                                              commandActive: commandActive)
+
         for row in firstRow...lastRow {
             if row < 0 {
                 continue
@@ -1352,7 +1391,7 @@ extension TerminalView {
             } 
             #endif
             let line = displayBuffer.lines [row]
-            let lineInfo = buildAttributedString(row: row, line: line, cols: displayBuffer.cols)
+            let (lineInfo, preparedSegments) = builtRow(row: row, line: line, cols: displayBuffer.cols, state: cacheState)
             let rowBase = lineOrigin.y + cellDimension.height
             var underTextImages: [AppleImage] = []
             var overTextKittyImages: [AppleImage] = []
@@ -1384,11 +1423,10 @@ extension TerminalView {
                 overTextKittyImages.sort(by: sortKitty)
             }
 
-            // Pre-create CTLines and resolve each run's attributes ONCE per row.
-            // Both the background and the glyph loop need the same values, and
-            // bridging CTRunGetAttributes into a Swift dictionary is the single
-            // most expensive thing either loop used to do per run.
-            let preparedSegments = prepareSegments(lineInfo)
+            // The CTLines and each run's attributes are resolved ONCE per row
+            // (`builtRow`): both the background and the glyph loop need the same
+            // values, and bridging CTRunGetAttributes into a Swift dictionary is
+            // the single most expensive thing either loop used to do per run.
 
             // Background fill loop — uses cached CTLines
             context.saveGState()

@@ -82,6 +82,13 @@ public final class BufferLine: CustomDebugStringConvertible {
         }
     }
 
+    /// The first `count` cells as raw bytes, for comparing a row with an
+    /// earlier copy of it.
+    func withCellBytes<R> (count: Int, _ body: (UnsafeRawBufferPointer) -> R) -> R {
+        let n = max(0, min(count, dataSize))
+        return body(UnsafeRawBufferPointer(start: data.baseAddress, count: n * MemoryLayout<CharData>.stride))
+    }
+
     public func getData() -> [CharData] {
         Array(data[0..<dataSize])
     }
