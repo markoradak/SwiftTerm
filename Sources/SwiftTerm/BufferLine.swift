@@ -35,6 +35,17 @@ public final class BufferLine: CustomDebugStringConvertible {
 
     private var data: UnsafeMutableBufferPointer<CharData>
     private var dataSize: Int
+    /// Cells held in `data`; the rest of the line, up to `dataSize`, is `tail`.
+    /// Equal to `dataSize` except in a line `compact()` shortened.
+    ///
+    /// A line is as wide as the terminal, and most lines in scrollback hold
+    /// far less: in a 200-column pane a 40-character line was 3.2 KB, 80% of it
+    /// copies of one blank cell. Scrolling a line off the screen stores it only
+    /// up to its last different cell (`Terminal.scroll`). Reads see the same
+    /// cells either way; a write first restores the full line
+    /// (`materializeIfNeeded`), so no other code knows.
+    private var stored: Int
+    private var tail: CharData
 
     private var fillCharacter: CharData //used to initialise data
 
@@ -47,6 +58,8 @@ public final class BufferLine: CustomDebugStringConvertible {
         buf.initialize(repeating: fillCharacter)
         data = buf
         dataSize = cols
+        stored = cols
+        tail = fillCharacter
         self.isWrapped = isWrapped
     }
 
@@ -56,18 +69,75 @@ public final class BufferLine: CustomDebugStringConvertible {
         isWrapped = other.isWrapped
         renderMode = other.renderMode
         images = other.images
-        let otherSize = other.dataSize
-        let buf = UnsafeMutableBufferPointer<CharData>.allocate(capacity: otherSize)
+        let otherStored = other.stored
+        let buf = UnsafeMutableBufferPointer<CharData>.allocate(capacity: otherStored)
         #if os(Linux) || os(Windows)
-        for i in 0..<otherSize {
+        for i in 0..<otherStored {
             buf.initializeElement(at: i, to: other.data[i])
         }
         #else
-        _ = buf.initialize(fromContentsOf: other.data[0..<otherSize])
+        _ = buf.initialize(fromContentsOf: other.data[0..<otherStored])
         #endif
         
         data = buf
-        dataSize = otherSize
+        dataSize = other.dataSize
+        stored = otherStored
+        tail = other.tail
+    }
+
+    // MARK: Compact storage
+
+    /// The cell at `index` (< `dataSize`), whether stored or part of `tail`.
+    @inline(__always)
+    private func cell (_ index: Int) -> CharData {
+        index < stored ? data [index] : tail
+    }
+
+    /// Whether `compact()` shortened this line (for tests).
+    var isCompact: Bool { stored < dataSize }
+
+    /// Bytes `data` holds (for tests).
+    var storedBytes: Int { data.count * MemoryLayout<CharData>.stride }
+
+    /// Stores the line only up to its last cell that differs from the cells
+    /// after it, when that saves at least `minimumSaving` cells.
+    func compact (minimumSaving: Int = 8) {
+        guard stored == dataSize, dataSize > 0 else { return }
+        let last = data [dataSize - 1]
+        var end = dataSize - 1
+        while end > 0 && data [end - 1].rendersSame (as: last) {
+            end -= 1
+        }
+        guard dataSize - end >= minimumSaving else { return }
+        let buf = UnsafeMutableBufferPointer<CharData>.allocate(capacity: end)
+        if end > 0 {
+            #if os(Linux) || os(Windows)
+            for i in 0..<end { buf.initializeElement(at: i, to: data[i]) }
+            #else
+            _ = buf.initialize(fromContentsOf: data[0..<end])
+            #endif
+        }
+        data.deinitialize()
+        data.deallocate()
+        data = buf
+        stored = end
+        tail = last
+    }
+
+    /// Restores the full line before a write.
+    @inline(__always)
+    private func materializeIfNeeded () {
+        if stored < dataSize { materialize() }
+    }
+
+    private func materialize () {
+        let buf = UnsafeMutableBufferPointer<CharData>.allocate(capacity: dataSize)
+        for i in 0..<stored { buf.initializeElement(at: i, to: data[i]) }
+        for i in stored..<dataSize { buf.initializeElement(at: i, to: tail) }
+        data.deinitialize()
+        data.deallocate()
+        data = buf
+        stored = dataSize
     }
 
     deinit {
@@ -86,11 +156,17 @@ public final class BufferLine: CustomDebugStringConvertible {
     /// earlier copy of it.
     func withCellBytes<R> (count: Int, _ body: (UnsafeRawBufferPointer) -> R) -> R {
         let n = max(0, min(count, dataSize))
-        return body(UnsafeRawBufferPointer(start: data.baseAddress, count: n * MemoryLayout<CharData>.stride))
+        if n <= stored {
+            return body(UnsafeRawBufferPointer(start: data.baseAddress, count: n * MemoryLayout<CharData>.stride))
+        }
+        // A compact line, shown while scrolled back: lay its cells out without
+        // keeping the full line.
+        let cells = (0..<n).map { cell($0) }
+        return cells.withUnsafeBytes(body)
     }
 
     public func getData() -> [CharData] {
-        Array(data[0..<dataSize])
+        (0..<dataSize).map { cell($0) }
     }
 
     /// Accesses the CharIndex at the specified position
@@ -98,14 +174,18 @@ public final class BufferLine: CustomDebugStringConvertible {
         get {
             // The x value in a buffer can point beyond the column, due to the way that we allow
             // buffer.x to grow (this is to support some wrapmodes and write on the edge)
+            if index < stored {
+                return data [index]
+            }
             let dataSize = self.dataSize
             if index >= dataSize {
                 /* print ("Warning: the method \(callingMethod) has not been audited to clamp buffer.x to cols-1; fixing") */
-                return data [dataSize-1]
+                return cell (dataSize-1)
             }
-            return data [index]
+            return tail
         }
         set(value) {
+            materializeIfNeeded()
             if index >= dataSize {
                 // All bugs I was aware of have been handled, but keep this message here to
                 // help future refactorings.
@@ -121,28 +201,43 @@ public final class BufferLine: CustomDebugStringConvertible {
 
     /// Returns the number of character cells the element at this position occupies.
     public func getWidth (index: Int) -> Int {
-        return Int (data [index].width)
+        return Int (cell (index).width)
     }
 
     func clear(with attribute: Attribute) {
         bumpVersion()
         let empty = CharData(attribute: attribute)
-        data.update(repeating: empty)
+        fillWhole(with: empty)
         images = nil
+    }
+
+    /// Sets every cell, giving a compact line full storage without copying
+    /// cells about to be overwritten (recycling reuses scrollback lines).
+    private func fillWhole (with value: CharData) {
+        if stored < dataSize {
+            data.deinitialize()
+            data.deallocate()
+            data = UnsafeMutableBufferPointer<CharData>.allocate(capacity: dataSize)
+            data.initialize(repeating: value)
+            stored = dataSize
+        } else {
+            data.update(repeating: value)
+        }
     }
     /// Test whether contains any chars.
     public func hasContent (index: Int) -> Bool {
-        data [index].code != 0 || data [index].attribute != CharData.defaultAttr;
+        let c = cell (index)
+        return c.code != 0 || c.attribute != CharData.defaultAttr;
     }
 
     /// True if the buffer line has any values stored in it, false otherwise
     public func hasAnyContent () -> Bool {
-        for i in 0..<dataSize {
+        for i in 0..<stored {
             if hasContent(index: i) {
                 return true
             }
         }
-        return false
+        return stored < dataSize && hasContent(index: stored)
     }
 
     /// Repeatedly inserts a CharData elements into the buffer line.
@@ -153,6 +248,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     public func insertCells (pos: Int, n: Int, rightMargin: Int, fillData: CharData)
     {
         bumpVersion()
+        materializeIfNeeded()
         let len = rightMargin + 1
         let pos = pos % len
         if n < len - pos {
@@ -173,6 +269,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     public func deleteCells (pos: Int, n: Int, rightMargin: Int, fillData: CharData)
     {
         bumpVersion()
+        materializeIfNeeded()
         let len = rightMargin + 1
         let p = pos % len
         if n < len - p {
@@ -193,6 +290,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     public func replaceCells (start: Int, end: Int, fillData : CharData)
     {
         bumpVersion()
+        materializeIfNeeded()
         let length = dataSize
         var idx = start
         while idx < end && idx < length {
@@ -206,6 +304,8 @@ public final class BufferLine: CustomDebugStringConvertible {
     public func resize (cols: Int, fillData: CharData)
     {
         bumpVersion()
+        materializeIfNeeded()
+        defer { stored = dataSize }
         let len = dataSize
         if len == cols {
             return
@@ -261,7 +361,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     public func fill (with: CharData)
     {
         bumpVersion()
-        data.update(repeating: with)
+        fillWhole(with: with)
     }
 
     /// Fills the specified region of the bufferline with the specified ``CharData``
@@ -272,6 +372,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     public func fill (with: CharData, atCol: Int, len: Int)
     {
         bumpVersion()
+        materializeIfNeeded()
         for i in 0..<len {
             data [i+atCol] = with
         }
@@ -281,25 +382,24 @@ public final class BufferLine: CustomDebugStringConvertible {
     public func copyFrom (line: BufferLine)
     {
         bumpVersion()
+        // Copying a line onto itself changes nothing, and reading a compact
+        // line after freeing its storage would.
+        if line === self { return }
         let srcSize = line.dataSize
         if data.count < srcSize {
             data.deinitialize()
             data.deallocate()
-            let newBuf = UnsafeMutableBufferPointer<CharData>.allocate(capacity: srcSize)
-#if os(Linux) || os(Windows)
+            data = UnsafeMutableBufferPointer<CharData>.allocate(capacity: srcSize)
             for i in 0..<srcSize {
-                newBuf.initializeElement(at: i, to: line.data[i])
+                data.initializeElement(at: i, to: line.cell(i))
             }
-#else
-            _ = newBuf.initialize(fromContentsOf: line.data[0..<srcSize])
-#endif
-            data = newBuf
         } else {
             for i in 0..<srcSize {
-                data[i] = line.data[i]
+                data[i] = line.cell(i)
             }
         }
         dataSize = srcSize
+        stored = srcSize
         isWrapped = line.isWrapped
     }
 
@@ -307,7 +407,10 @@ public final class BufferLine: CustomDebugStringConvertible {
     ///
     public func getTrimmedLength () -> Int
     {
-        for i in (0..<dataSize).reversed() {
+        if stored < dataSize && tail.code != 0 {
+            return dataSize - 1 + Int(tail.width)
+        }
+        for i in (0..<stored).reversed() {
             if data [i].code != 0 {
                 return i + Int(data[i].width)
             }
@@ -324,6 +427,7 @@ public final class BufferLine: CustomDebugStringConvertible {
     public func copyFrom (_ src: BufferLine, srcCol: Int, dstCol: Int, len: Int)
     {
         bumpVersion()
+        materializeIfNeeded()
         if src === self && srcCol > dstCol {
             // Overlapping forward copy: go left-to-right (already safe)
             for i in 0..<len {
@@ -336,7 +440,7 @@ public final class BufferLine: CustomDebugStringConvertible {
             }
         } else {
             for i in 0..<len {
-                data[dstCol + i] = src.data[srcCol + i]
+                data[dstCol + i] = src.cell(srcCol + i)
             }
         }
     }
@@ -357,7 +461,8 @@ public final class BufferLine: CustomDebugStringConvertible {
         if !skipNullCellsFollowingWide {
             var result = ""
             for i in startCol..<limit {
-                let character = characterProvider?(data [i]) ?? data [i].getCharacter ()
+                let c = cell (i)
+                let character = characterProvider?(c) ?? c.getCharacter ()
                 result.append (character)
             }
             return result
@@ -365,16 +470,16 @@ public final class BufferLine: CustomDebugStringConvertible {
         var result = ""
         var idx = startCol
         while idx < limit {
-            if idx > 0 && data [idx].code == 0 && data [idx-1].width == 2 {
+            if idx > 0 && cell (idx).code == 0 && cell (idx-1).width == 2 {
                 idx += 1
                 continue
             }
-            let cell = data [idx]
-            let character = characterProvider?(cell) ?? cell.getCharacter ()
+            let current = cell (idx)
+            let character = characterProvider?(current) ?? current.getCharacter ()
             result.append (character)
-            if cell.width == 2 {
+            if current.width == 2 {
                 let nextIndex = idx + 1
-                if nextIndex < limit && data [nextIndex].code == 0 {
+                if nextIndex < limit && cell (nextIndex).code == 0 {
                     idx += 2
                     continue
                 }

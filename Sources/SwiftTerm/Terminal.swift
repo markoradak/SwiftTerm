@@ -5220,6 +5220,10 @@ open class Terminal {
     
     var blankLine: BufferLine = BufferLine(cols: 0)
     
+    /// Whether lines scrolled into scrollback are stored compactly
+    /// (`BufferLine.compact`). Off only in tests comparing the two.
+    var compactsScrollback = true
+
     public func scroll (isWrapped: Bool = false)
     {
         let buffer = self.buffer
@@ -5312,6 +5316,11 @@ open class Terminal {
                 if userScrolling {
                     buffer.yDisp = max (buffer.yDisp - 1, 0)
                 }
+            }
+            // The line that left the screen is in scrollback now: store it
+            // only up to its last different cell (`BufferLine.compact`).
+            if compactsScrollback && buffer.yBase > 0 {
+                lines [buffer.yBase - 1].compact ()
             }
         } else {
             // scrollTop is non-zero which means no line will be going to the
