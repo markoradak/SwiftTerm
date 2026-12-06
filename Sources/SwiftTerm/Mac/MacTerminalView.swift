@@ -709,6 +709,35 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     }
     #endif
     
+#if canImport(MetalKit)
+    /// The buffer rows on screen, for marking them all dirty.
+    func metalVisibleRange() -> ClosedRange<Int>? {
+        let buffer = terminal.displayBuffer
+        guard buffer.lines.count > 0 else { return nil }
+        let start = buffer.yDisp
+        let end = min(buffer.lines.count - 1, buffer.yDisp + buffer.rows - 1)
+        return start <= end ? start...end : nil
+    }
+
+    /// Under Metal, `needsDisplay = true` repaints every visible row.
+    ///
+    /// `draw(_:)` returns at once while the Metal view draws, so a host that
+    /// asks for a full repaint this way — after revealing a view it had hidden,
+    /// or changing its colours — used to get nothing: the Metal view went on
+    /// showing its last frame, and its row cache kept the old text.
+    open override var needsDisplay: Bool {
+        get { super.needsDisplay }
+        set {
+            if newValue, metalView != nil {
+                markMetalDirty(metalVisibleRange())
+                requestMetalDisplay()
+                return
+            }
+            super.needsDisplay = newValue
+        }
+    }
+#endif
+
     func getCurrentGraphicsContext () -> CGContext?
     {
         NSGraphicsContext.current?.cgContext
@@ -1930,18 +1959,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations, 
     open func selectionChanged(source: Terminal) {
         #if canImport(MetalKit)
         if metalView != nil {
-            let buffer = terminal.displayBuffer
-            if buffer.lines.count == 0 {
-                metalDirtyRange = nil
-            } else {
-                let startRow = buffer.yDisp
-                let endRow = min(buffer.lines.count - 1, buffer.yDisp + buffer.rows - 1)
-                if startRow <= endRow {
-                    metalDirtyRange = startRow...endRow
-                } else {
-                    metalDirtyRange = nil
-                }
-            }
+            markMetalDirty(metalVisibleRange())
             queueMetalDisplay()
             return
         }

@@ -1722,9 +1722,7 @@ extension TerminalView {
 #if canImport(MetalKit)
         if metalView != nil {
             let buffer = terminal.displayBuffer
-            if buffer.lines.count == 0 {
-                metalDirtyRange = nil
-            } else {
+            if buffer.lines.count > 0 {
                 let maxRow = buffer.lines.count - 1
                 let visibleStart = buffer.yDisp
                 let visibleEnd = min(maxRow, buffer.yDisp + buffer.rows - 1)
@@ -1734,16 +1732,12 @@ extension TerminalView {
                     let clampedStart = max(0, min(absStart, maxRow))
                     let clampedEnd = max(0, min(absEnd, maxRow))
                     if clampedStart <= clampedEnd {
-                        metalDirtyRange = clampedStart...clampedEnd
+                        markMetalDirty(clampedStart...clampedEnd)
                     } else if visibleStart <= visibleEnd {
-                        metalDirtyRange = visibleStart...visibleEnd
-                    } else {
-                        metalDirtyRange = nil
+                        markMetalDirty(visibleStart...visibleEnd)
                     }
                 } else if visibleStart <= visibleEnd {
-                    metalDirtyRange = visibleStart...visibleEnd
-                } else {
-                    metalDirtyRange = nil
+                    markMetalDirty(visibleStart...visibleEnd)
                 }
             }
             requestMetalDisplay()
@@ -1758,7 +1752,7 @@ extension TerminalView {
         // life data being fed into it.
         #if canImport(MetalKit)
         if metalView != nil {
-            metalDirtyRange = metalVisibleRange()
+            markMetalDirty(metalVisibleRange())
             requestMetalDisplay()
         } else {
             setNeedsDisplay(bounds)
@@ -1866,6 +1860,22 @@ extension TerminalView {
     }
 
 #if canImport(MetalKit)
+    /// Adds rows to the set the Metal renderer rebuilds on its next frame.
+    ///
+    /// This merges rather than assigns. Several updates can arrive before a
+    /// frame is drawn — always while the view is hidden, where no frame is
+    /// drawn at all — and assigning kept only the last update's rows, so a
+    /// row changed by an earlier one was drawn from the renderer's row cache:
+    /// stale text that stayed until something else touched that row.
+    func markMetalDirty(_ rows: ClosedRange<Int>?) {
+        guard let rows else { return }
+        if let existing = metalDirtyRange {
+            metalDirtyRange = min(existing.lowerBound, rows.lowerBound)...max(existing.upperBound, rows.upperBound)
+        } else {
+            metalDirtyRange = rows
+        }
+    }
+
     func requestMetalDisplay() {
         guard let metalView = metalView else {
             return
