@@ -5468,6 +5468,11 @@ open class Terminal {
         endSynchronizedOutput ()
         let oldCols = self.cols
         resizeBuffers(newColumns: newCols, newRows: newRows)
+        // Reflow rebuilds lines at the new width, scrollback included.
+        if compactsScrollback {
+            let lines = normalBuffer.lines
+            for i in 0..<min(normalBuffer.yBase, lines.count) { lines [i].compact () }
+        }
         self.cols = newCols
         self.rows = newRows
         options.cols = newCols

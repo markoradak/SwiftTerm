@@ -197,6 +197,9 @@ final class CompactScrollbackTests: XCTestCase {
         compact.resize(cols: 140, rows: 30)
         full.resize(cols: 140, rows: 30)
         assertSameBuffers(compact, full, "wider")
+        // Reflow rebuilds every line at full width; scrollback is compacted again.
+        let afterResize = (0..<compact.buffer.yBase).filter { compact.buffer.lines[$0].isCompact }.count
+        XCTAssertGreaterThan(afterResize, compact.buffer.yBase / 2, "scrollback is compact again after a resize")
 
         // Writing again after lines came back onto the screen from scrollback.
         feed(output(lines: 120, seed: 3) + "\u{1b}[5;5Hoverwritten\u{1b}[2J\u{1b}[3J")
