@@ -320,6 +320,20 @@ internal class CircularBufferLineList {
         onLinePushed?(value.images != nil)
     }
 
+    /// Replaces the contents with `lines`, oldest first, without `push`'s
+    /// per-line work: a synchronized-output snapshot loads every line of the
+    /// buffer at the start of each frame (`Terminal.snapshotBuffer`).
+    func load (_ lines: [BufferLine?])
+    {
+        precondition(lines.count <= maxLength)
+        var storage = lines
+        storage.reserveCapacity(maxLength)
+        storage.append(contentsOf: repeatElement(nil, count: maxLength - lines.count))
+        array = storage
+        startIndex = 0
+        _count = lines.count
+    }
+
     func recycle (clearAttribute: Attribute)
     {
         if count != maxLength {
@@ -330,7 +344,17 @@ internal class CircularBufferLineList {
         startIndex += 1
         startIndex = startIndex % maxLength
         let hadImages = array[index]?.images != nil
-        array[index]?.clear(with: clearAttribute)
+        if array[index] != nil && !isKnownUniquelyReferenced(&array[index]!) {
+            // A synchronized-output snapshot still shows this line as
+            // scrollback (`Terminal.snapshotBuffer`): leave it be and give the
+            // buffer a new line in its place.
+            let old = array[index]!
+            let fresh = BufferLine(cols: old.count, fillData: CharData(attribute: clearAttribute), isWrapped: old.isWrapped)
+            fresh.renderMode = old.renderMode
+            array[index] = fresh
+        } else {
+            array[index]?.clear(with: clearAttribute)
+        }
         onLineRecycled?(hadImages)
         //array [index] = makeEmpty! (-1)
     }

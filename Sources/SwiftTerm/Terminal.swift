@@ -5645,9 +5645,24 @@ open class Terminal {
         copy.savedCharset = source.savedCharset
         copy.scrollback = source.scrollback
 
-        for idx in 0..<source.lines.count {
-            copy.lines.push(BufferLine(from: source.lines[idx]))
+        // Scrollback lines are shared, not copied: output writes only to
+        // screen rows, and the one change a scrollback line can see while the
+        // snapshot is up, being recycled as the new bottom row once scrollback
+        // is full, replaces a shared line instead of clearing it
+        // (`CircularBufferLineList.recycle`). Copying every line made each
+        // synchronized frame a copy of the whole scrollback: 3.9 ms a frame
+        // with 10,000 lines, for a frame that changed six rows.
+        let screenStart = source.yBase
+        let total = source.lines.count
+        if copy.lines.maxLength < total { copy.lines.maxLength = total }
+        var lines = [BufferLine?]()
+        lines.reserveCapacity(copy.lines.maxLength)
+        for idx in 0..<total {
+            let line = source.lines[idx]
+            lines.append(idx < screenStart ? line : BufferLine(from: line))
         }
+        copy.lines.load(lines)
+        if source.hasAnyImages { copy.recalculateLinesWithImagesCount() }
         return copy
     }
 
